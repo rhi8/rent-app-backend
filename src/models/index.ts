@@ -1,8 +1,10 @@
 import { Sequelize } from "sequelize";
 import { GameEntity } from "./gameEntity";
 import { GameItemEntity } from "./gameItemEntity";
+import { applyAssociations } from "./associations";
 
 const databaseUrl = process.env.DATABASE_URL as string;
+
 export const sequelize = new Sequelize(databaseUrl, {
   dialect: "postgres",
   logging: false,
@@ -12,8 +14,7 @@ export const sequelize = new Sequelize(databaseUrl, {
 GameEntity.initModel(sequelize);
 GameItemEntity.initModel(sequelize);
 
-// associations
-GameEntity.associate({ GameItemEntity });
-GameItemEntity.associate({ GameEntity });
+// apply all associations in one place
+applyAssociations();
 
 export { GameEntity, GameItemEntity };

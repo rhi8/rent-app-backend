@@ -1,96 +1,182 @@
+// src/utils/queryHelpers.ts
+import { Op, Order } from "sequelize";
 import { GameEntity, GameItemEntity } from "../models";
 import { ItemStatus } from "../models/gameItemEntity";
 
-// ---- GAME ENTITY HELPERS ----
-
-/** Find a game by its reference UUID */
-export async function getGameByReference(reference: string) {
+/** Get a single game by its public ref (excludes soft-deleted). */
+export async function getGameByAssignRef(gameAssignRef: string) {
   return GameEntity.findOne({
-    where: { reference },
-    include: [{ model: GameItemEntity, as: "items" }],
+    where: { gameAssignRef, is_deleted: false },
+    include: [
+      {
+        model: GameItemEntity,
+        as: "items",
+        where: { is_deleted: false },
+        required: false,
+      },
+    ],
   });
 }
 
-/** List all games (optionally filter by genre or platform) */
-export async function listGames(filters?: {
-  genres?: string[];
-  played_platform_options?: string[];
+/** Get a single item by its public ref (excludes soft-deleted). */
+export async function getItemByAssignRef(gameItemAssignRef: string) {
+  return GameItemEntity.findOne({
+    where: { gameItemAssignRef, is_deleted: false },
+  });
+}
+
+/**
+ * Search / filter games with pagination and optional item-level filters.
+ * - distinct: true so count() isn’t inflated by JOINs.
+ * - include.required = false so games without matching items still appear.
+ */
+export async function findGamesByFilter(opts: {
+  name?: string;                     // ILIKE partial name
+  genres?: string[];                 // overlaps any
+  played_platform?: string | string[]; // overlaps any of game.played_platform_options
+  item_status?: ItemStatus;          // filter items by status
+  available_for_rent?: boolean;      // filter items by rentable
+  page?: number;
+  pageSize?: number;
+  sortBy?: string;                   // e.g., "created_date", "name"
+  sortDir?: "ASC" | "DESC";
 }) {
-  const where: any = {};
+  const {
+    name,
+    genres,
+    played_platform,
+    item_status,
+    available_for_rent,
+    page = 1,
+    pageSize = 20,
+    sortBy = "created_date",
+    sortDir = "DESC",
+  } = opts;
 
-  if (filters?.genres?.length) {
-    where.genres = filters.genres; // matches exact array; extend with operators if needed
+  const whereGame: any = { is_deleted: false };
+
+  if (name && typeof name === "string") {
+    whereGame.name = { [Op.iLike]: `%${name}%` };
   }
 
-  if (filters?.played_platform_options?.length) {
-    where.played_platform_options = filters.played_platform_options;
+  if (Array.isArray(genres) && genres.length > 0) {
+    whereGame.genres = { [Op.overlap]: genres };
   }
 
-  return GameEntity.findAll({ where });
+  if (played_platform && (Array.isArray(played_platform) ? played_platform.length : true)) {
+    const arr = Array.isArray(played_platform) ? played_platform : [played_platform];
+    whereGame.played_platform_options = { [Op.overlap]: arr };
+  }
+
+  const include: any[] = [];
+  if (item_status || available_for_rent !== undefined) {
+    include.push({
+      model: GameItemEntity,
+      as: "items",
+      required: false,
+      where: {
+        is_deleted: false,
+        ...(item_status ? { status: item_status } : {}),
+        ...(available_for_rent !== undefined ? { available_for_rent } : {}),
+      },
+    });
+  }
+
+  const offset = (Math.max(1, Number(page)) - 1) * Math.max(1, Number(pageSize));
+  const limit = Math.max(1, Number(pageSize));
+  const order: Order = [[String(sortBy), String(sortDir).toUpperCase() === "ASC" ? "ASC" : "DESC"]];
+
+  const { rows, count } = await GameEntity.findAndCountAll({
+    where: whereGame,
+    include,
+    offset,
+    limit,
+    order,
+    distinct: true,
+  });
+
+  return {
+    total: typeof count === "number" ? count : Array.isArray(count) ? count.length : 0,
+    page: Number(page),
+    pageSize: Number(pageSize),
+    data: rows,
+  };
 }
 
-// ---- GAME ITEM HELPERS ----
-
-/** Find an item by its reference UUID */
-export async function getItemByReference(reference: string) {
-  return GameItemEntity.findOne({ where: { reference } });
+/** Very simple "similar games" helper by first token of name. */
+export async function findSimilarGamesByName(name: string, limit = 10) {
+  const token = name?.trim().split(/\s+/)[0];
+  if (!token) return [];
+  return GameEntity.findAll({
+    where: {
+      is_deleted: false,
+      name: { [Op.iLike]: `%${token}%` },
+    },
+    limit,
+    order: [["created_date", "DESC"]] as Order,
+  });
 }
 
-/** List all items with optional filters */
+/** List items with optional filters (excludes soft-deleted by default). */
 export async function listItems(filters?: {
-  gameReference?: string;
-  availableToRent?: boolean;
+  gameAssignRef?: string;
+  available_for_rent?: boolean;
   status?: ItemStatus;
+  page?: number;
+  pageSize?: number;
+  sortBy?: string;                   // e.g., "gameItemAssignRef", "purchase_date"
+  sortDir?: "ASC" | "DESC";
 }) {
-  const where: any = {};
+  const {
+    gameAssignRef,
+    available_for_rent,
+    status,
+    page = 1,
+    pageSize = 50,
+    sortBy = "gameItemAssignRef",
+    sortDir = "DESC",
+  } = filters || {};
 
-  if (filters?.gameReference) {
-    where.game_reference = filters.gameReference;
-  }
+  const where: any = { is_deleted: false };
+  if (gameAssignRef) where.gameAssignRef = gameAssignRef;
+  if (available_for_rent !== undefined) where.available_for_rent = available_for_rent;
+  if (status) where.status = status;
 
-  if (filters?.availableToRent !== undefined) {
-    where.available_to_rent = filters.availableToRent;
-  }
+  const offset = (Math.max(1, Number(page)) - 1) * Math.max(1, Number(pageSize));
+  const limit = Math.max(1, Number(pageSize));
+  const order: Order = [[String(sortBy), String(sortDir).toUpperCase() === "ASC" ? "ASC" : "DESC"]];
 
-  if (filters?.status) {
-    where.status = filters.status;
-  }
+  const { rows, count } = await GameItemEntity.findAndCountAll({
+    where,
+    offset,
+    limit,
+    order,
+    distinct: true,
+  });
 
-  return GameItemEntity.findAll({ where });
+  return {
+    total: typeof count === "number" ? count : Array.isArray(count) ? count.length : 0,
+    page: Number(page),
+    pageSize: Number(pageSize),
+    data: rows,
+  };
 }
 
-/** Update the status of an item by reference */
-export async function updateItemStatus(reference: string, status: ItemStatus) {
-  const item = await GameItemEntity.findOne({ where: { reference } });
-  if (!item) return null;
-
-  item.status = status;
-  await item.save();
-  return item;
+/** Soft-delete helpers (no hard delete). */
+export async function softDeleteGame(gameAssignRef: string) {
+  const game = await GameEntity.findOne({ where: { gameAssignRef, is_deleted: false } });
+  if (!game) return null;
+  await game.update({ is_deleted: true, deleted_at: new Date() });
+  await GameItemEntity.update(
+    { is_deleted: true, deleted_at: new Date() },
+    { where: { gameAssignRef, is_deleted: false } }
+  );
+  return game;
 }
 
-/** Mark an item as rented (set available_to_rent=false and status="rented") */
-export async function rentItem(reference: string) {
-  const item = await GameItemEntity.findOne({ where: { reference } });
+export async function softDeleteItem(gameItemAssignRef: string) {
+  const item = await GameItemEntity.findOne({ where: { gameItemAssignRef, is_deleted: false } });
   if (!item) return null;
-
-  if (!item.available_to_rent || item.status !== "available") {
-    throw new Error("Item is not available for rent");
-  }
-
-  item.available_to_rent = false;
-  item.status = "rented";
-  await item.save();
-  return item;
-}
-
-/** Mark an item as returned (set available_to_rent=true and status="available") */
-export async function returnItem(reference: string) {
-  const item = await GameItemEntity.findOne({ where: { reference } });
-  if (!item) return null;
-
-  item.available_to_rent = true;
-  item.status = "available";
-  await item.save();
+  await item.update({ is_deleted: true, deleted_at: new Date() });
   return item;
 }
